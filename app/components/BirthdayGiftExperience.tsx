@@ -109,6 +109,24 @@ const CONFETTI_PARTICLES: readonly ConfettiParticle[] = [
   { id: 20, tx: "0px", ty: "-170px", rot: "320deg", delay: "40ms", color: "#E11D48", width: "8px", height: "12px" },
 ];
 
+type PreloadState = "loading" | "ready";
+
+const PRELOAD_IMAGE_SRCS: readonly string[] = [
+  kasuzaMarriedImg.src,
+  catLaughtGif.src,
+  laughingCatGif.src,
+  extraCatGif.src,
+  wowokImg.src,
+  monkeyImg.src,
+];
+
+const PRELOAD_AUDIO_TRACKS: readonly AudioTrack[] = [
+  "birthday",
+  "sorryYe",
+  "angel",
+  "catLaugh",
+];
+
 const PRANK_COUNTDOWN_SECONDS = 6;
 
 function ConfettiBurst({ burstKey }: { burstKey: number }) {
@@ -142,17 +160,19 @@ function ConfettiBurst({ burstKey }: { burstKey: number }) {
 }
 
 export default function BirthdayGiftExperience() {
+  const [preloadState, setPreloadState] = useState<PreloadState>("loading");
+  const [preloadProgress, setPreloadProgress] = useState(0);
   const [stage, setStage] = useState<Stage>("closed");
   const [burstKey, setBurstKey] = useState(0);
   const [autoPrankCountdown, setAutoPrankCountdown] = useState<number | null>(
     PRANK_COUNTDOWN_SECONDS,
   );
-  const [muted, setMuted] = useState(false);
   const [needsAudioUnlock, setNeedsAudioUnlock] = useState(false);
 
   const audioMapRef = useRef<Partial<Record<AudioTrack, HTMLAudioElement>>>({});
   const currentTrackRef = useRef<AudioTrack | null>(null);
-  const mutedRef = useRef(false);
+  const preloadedImagesRef = useRef<HTMLImageElement[]>([]);
+  const hasPrimedRef = useRef(false);
 
   const getOrCreateAudio = useCallback((track: AudioTrack) => {
     const existing = audioMapRef.current[track];
@@ -179,12 +199,8 @@ export default function BirthdayGiftExperience() {
   }, []);
 
   const playTrack = useCallback(
-    (
-      track: AudioTrack,
-      options?: { restart?: boolean; forcePlay?: boolean },
-    ) => {
+    (track: AudioTrack, options?: { restart?: boolean }) => {
       const restart = options?.restart ?? true;
-      const forcePlay = options?.forcePlay ?? false;
 
       const tracks = Object.keys(audioMapRef.current) as AudioTrack[];
       for (const otherTrack of tracks) {
@@ -195,12 +211,9 @@ export default function BirthdayGiftExperience() {
         otherAudio.currentTime = 0;
       }
 
-      if (mutedRef.current && !forcePlay) {
-        currentTrackRef.current = null;
-        return;
-      }
-
       const audio = getOrCreateAudio(track);
+      audio.muted = false;
+      audio.volume = AUDIO_TRACKS[track].volume;
       if (
         !restart &&
         currentTrackRef.current === track &&
@@ -228,33 +241,169 @@ export default function BirthdayGiftExperience() {
     [getOrCreateAudio],
   );
 
+  // Preload all 6 images/GIFs and all 4 audio tracks upfront, then autoplay birthday music
+  useEffect(() => {
+    let cancelled = false;
+    const totalAssets = PRELOAD_IMAGE_SRCS.length + PRELOAD_AUDIO_TRACKS.length;
+    let loadedCount = 0;
+    const preloadedImgs: HTMLImageElement[] = [];
+
+    const markAssetDone = () => {
+      if (cancelled) return;
+      loadedCount += 1;
+      setPreloadProgress(Math.round((loadedCount / totalAssets) * 100));
+    };
+
+    const preloadImage = (src: string) =>
+      new Promise<void>((resolve) => {
+        const img = new window.Image();
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
+          markAssetDone();
+          resolve();
+        };
+        const timeoutId = window.setTimeout(done, 8000);
+        img.onload = () => {
+          if (typeof img.decode === "function") {
+            img
+              .decode()
+              .catch(() => {})
+              .finally(done);
+          } else {
+            done();
+          }
+        };
+        img.onerror = done;
+        img.src = src;
+        preloadedImgs.push(img);
+      });
+
+    const preloadAudio = (track: AudioTrack) =>
+      new Promise<void>((resolve) => {
+        const audio = getOrCreateAudio(track);
+        if (audio.readyState >= 2) {
+          markAssetDone();
+          resolve();
+          return;
+        }
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
+          audio.removeEventListener("canplaythrough", done);
+          audio.removeEventListener("loadeddata", done);
+          audio.removeEventListener("error", done);
+          markAssetDone();
+          resolve();
+        };
+        const timeoutId = window.setTimeout(done, 3500);
+        audio.addEventListener("canplaythrough", done, { once: true });
+        audio.addEventListener("loadeddata", done, { once: true });
+        audio.addEventListener("error", done, { once: true });
+        audio.load();
+      });
+
+    Promise.all([
+      ...PRELOAD_IMAGE_SRCS.map(preloadImage),
+      ...PRELOAD_AUDIO_TRACKS.map(preloadAudio),
+    ]).then(() => {
+      if (cancelled) return;
+      preloadedImagesRef.current = preloadedImgs;
+      setPreloadState("ready");
+
+      const birthdayAudio = getOrCreateAudio("birthday");
+      birthdayAudio.muted = false;
+      birthdayAudio.volume = AUDIO_TRACKS.birthday.volume;
+      birthdayAudio.currentTime = 0;
+      currentTrackRef.current = "birthday";
+
+      birthdayAudio
+        .play()
+        .then(() => {
+          if (cancelled) return;
+          setNeedsAudioUnlock(false);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          currentTrackRef.current = null;
+          setNeedsAudioUnlock(true);
+        });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [getOrCreateAudio]);
+
+  const primeOtherTracks = useCallback(() => {
+    if (hasPrimedRef.current) return;
+    hasPrimedRef.current = true;
+
+    const otherTracks: readonly AudioTrack[] = ["sorryYe", "angel", "catLaugh"];
+    for (const track of otherTracks) {
+      const otherAudio = getOrCreateAudio(track);
+      otherAudio.muted = true;
+      otherAudio
+        .play()
+        .then(() => {
+          if (currentTrackRef.current === track) return;
+          otherAudio.pause();
+          otherAudio.currentTime = 0;
+          otherAudio.muted = false;
+          otherAudio.volume = AUDIO_TRACKS[track].volume;
+        })
+        .catch(() => {
+          otherAudio.muted = false;
+          otherAudio.volume = AUDIO_TRACKS[track].volume;
+        });
+    }
+  }, [getOrCreateAudio]);
+
   // Sync stage transitions with the appropriate track without overlapping audio
   useEffect(() => {
+    if (preloadState !== "ready") return;
     const targetTrack = getTrackForStage(stage);
     const shouldRestart =
       targetTrack !== "birthday" && currentTrackRef.current !== targetTrack;
     playTrack(targetTrack, { restart: shouldRestart });
-  }, [stage, playTrack]);
+  }, [preloadState, stage, playTrack]);
 
-  // Unlock autoplay on the user's first interaction if browser blocked mount autoplay
+  // Silently retry autoplay on focus/visibility or user's first gesture (no UI prompt)
   useEffect(() => {
-    if (!needsAudioUnlock || muted) return;
+    if (preloadState !== "ready" || !needsAudioUnlock) return;
 
-    const handleFirstInteraction = () => {
+    const tryResumeAudio = () => {
       const targetTrack = getTrackForStage(stage);
       playTrack(targetTrack, { restart: false });
+      primeOtherTracks();
     };
 
-    window.addEventListener("pointerdown", handleFirstInteraction, {
-      once: true,
-    });
-    window.addEventListener("keydown", handleFirstInteraction, { once: true });
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        tryResumeAudio();
+      }
+    };
+
+    window.addEventListener("focus", tryResumeAudio);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pointerdown", tryResumeAudio, { once: true });
+    window.addEventListener("touchstart", tryResumeAudio, { once: true });
+    window.addEventListener("click", tryResumeAudio, { once: true });
+    window.addEventListener("keydown", tryResumeAudio, { once: true });
 
     return () => {
-      window.removeEventListener("pointerdown", handleFirstInteraction);
-      window.removeEventListener("keydown", handleFirstInteraction);
+      window.removeEventListener("focus", tryResumeAudio);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pointerdown", tryResumeAudio);
+      window.removeEventListener("touchstart", tryResumeAudio);
+      window.removeEventListener("click", tryResumeAudio);
+      window.removeEventListener("keydown", tryResumeAudio);
     };
-  }, [needsAudioUnlock, muted, stage, playTrack]);
+  }, [preloadState, needsAudioUnlock, stage, playTrack, primeOtherTracks]);
 
   // Stop all audio on unmount
   useEffect(() => {
@@ -297,6 +446,7 @@ export default function BirthdayGiftExperience() {
   function handleOpenGift() {
     if (stage !== "closed") return;
     playTrack("birthday", { restart: false });
+    primeOtherTracks();
     setBurstKey((prev) => prev + 1);
     setStage("opening");
   }
@@ -325,60 +475,53 @@ export default function BirthdayGiftExperience() {
   }
 
   function handleReplaySorryYe() {
-    mutedRef.current = false;
-    setMuted(false);
-    playTrack("sorryYe", { restart: true, forcePlay: true });
+    playTrack("sorryYe", { restart: true });
   }
 
-  function handleToggleMute() {
-    if (muted) {
-      mutedRef.current = false;
-      setMuted(false);
-      playTrack(getTrackForStage(stage), { restart: false, forcePlay: true });
-    } else {
-      mutedRef.current = true;
-      setMuted(true);
-      setNeedsAudioUnlock(false);
-      stopAllAudio();
-    }
-  }
-
-  function handleUnlockAudio() {
-    mutedRef.current = false;
-    setMuted(false);
-    playTrack(getTrackForStage(stage), { restart: false, forcePlay: true });
-  }
-
-  const activeTrack = getTrackForStage(stage);
-  const activeTrackLabel = AUDIO_TRACKS[activeTrack].label;
   const isGiftStage =
     stage === "closed" || stage === "opening" || stage === "choosing";
 
-  return (
-    <div className="relative w-full px-4 py-3 flex flex-col items-center">
-      {/* Compact Clean-White Audio Control Pill */}
-      <div className="mb-3 flex flex-wrap items-center justify-center gap-2">
-        {needsAudioUnlock && !muted ? (
-          <button
-            type="button"
-            onClick={handleUnlockAudio}
-            className="cursor-pointer inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3 py-1 text-[11px] font-semibold text-zinc-900 shadow-2xs transition hover:border-zinc-400 active:scale-95"
-          >
-            🎵 Klik untuk nyalain {activeTrackLabel}
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={handleToggleMute}
-            className="cursor-pointer inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3 py-1 text-[11px] font-medium text-zinc-700 shadow-2xs transition hover:border-zinc-400 active:scale-95"
-          >
-            <span>{muted ? "🔇 Suara Dimatikan" : "🔊 Suara Aktif"}</span>
-            <span className="text-zinc-300">•</span>
-            <span className="text-zinc-500">{activeTrackLabel}</span>
-          </button>
-        )}
-      </div>
+  if (preloadState === "loading") {
+    return (
+      <div className="w-full px-5 py-8 flex flex-col items-center justify-center text-center">
+        <div
+          aria-hidden="true"
+          className="animate-gift-float mb-4 flex flex-col items-center"
+        >
+          <div className="flex items-end justify-center -mb-0.5">
+            <span className="h-3.5 w-4.5 rounded-full rounded-br-none border-2 border-red-700 bg-crimson -rotate-12" />
+            <span className="z-10 h-2.5 w-2.5 rounded-full border-2 border-red-700 bg-red-500" />
+            <span className="h-3.5 w-4.5 rounded-full rounded-bl-none border-2 border-red-700 bg-crimson rotate-12" />
+          </div>
+          <div className="h-3.5 w-16 rounded-md border border-zinc-200 bg-white shadow-2xs relative overflow-hidden">
+            <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-2.5 bg-crimson" />
+          </div>
+          <div className="-mt-0.5 h-10 w-14 rounded-b-lg border border-t-0 border-zinc-200 bg-white shadow-sm relative overflow-hidden">
+            <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-2.5 bg-crimson" />
+            <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-1.5 bg-crimson/90" />
+          </div>
+        </div>
 
+        <p className="font-display text-lg font-bold text-zinc-900">
+          Menyiapkan Kejutan...
+        </p>
+
+        <div className="mt-3 h-1.5 w-52 overflow-hidden rounded-full bg-zinc-100">
+          <div
+            className="h-full rounded-full bg-zinc-900 transition-all duration-200 ease-out"
+            style={{ width: `${preloadProgress}%` }}
+          />
+        </div>
+
+        <p className="mt-2 text-xs font-medium text-zinc-500">
+          {preloadProgress}% — Memuat gambar &amp; audio
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative w-full px-4 py-4 flex flex-col items-center">
       {isGiftStage && (
         <section className="animate-card-enter w-full flex flex-col items-center text-center">
           <p className="text-[10px] font-medium uppercase tracking-[0.2em] text-zinc-400">
@@ -525,6 +668,7 @@ export default function BirthdayGiftExperience() {
                 src={wowokImg}
                 alt="Wowok jangan dikasitau"
                 priority
+                unoptimized
                 className="aspect-square w-full object-cover rounded-xl"
               />
               <p className="mt-1.5 text-[11px] font-medium text-zinc-600">
@@ -536,6 +680,7 @@ export default function BirthdayGiftExperience() {
               <Image
                 src={monkeyImg}
                 alt="Ekspresi ketipu hadiah dollar"
+                unoptimized
                 className="aspect-square w-full object-cover rounded-xl"
               />
               <p className="mt-1.5 text-[11px] font-medium text-zinc-600">
@@ -585,6 +730,7 @@ export default function BirthdayGiftExperience() {
               src={kasuzaMarriedImg}
               alt="Kasuza memakai gaun pengantin"
               priority
+              unoptimized
               className="max-h-56 w-auto mx-auto object-cover object-top rounded-xl"
             />
           </div>
